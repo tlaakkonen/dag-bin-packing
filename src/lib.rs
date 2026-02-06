@@ -139,7 +139,7 @@ impl<S: BinState> SearchHead<S> {
             // Bins that start at the same location are equal
             // because we assume that BinState does NOT depend 
             // on the order that elements are added.
-            self.open.sort_by_key(|o| o.start);
+            self.open.sort_by_key(|o| std::cmp::Reverse(o.start));
             self.open.dedup_by_key(|o| o.start);
         }
     }
@@ -220,6 +220,10 @@ impl<S: BinState> Beam<S> {
             heads: std::mem::replace(&mut self.heads, HashMap::new()),
             priority: std::mem::replace(&mut self.priority, BTreeSet::new()).into_iter().rev()
         }
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item=(SearchNodeIndex, &mut SearchHead<S>)> {
+        self.heads.iter_mut().map(|(&node, value)| (node, &mut value.head))
     }
 
     fn feasible(&self, potential_score: Option<(i32, i32, i32)>) -> bool {
@@ -324,7 +328,6 @@ impl<'g, S: BinState, E: Send + Sync> Solver<'g, S, E> {
                     node
                 } else {
                     let node = self.search_graph.add_node(SearchNode::Root);
-                    self.search_graph[node] = head.close_best(node, &self.objective, self.context, &self.search_graph);
                     self.trans_table.insert(head.visited.clone(), node);
                     node
                 };
@@ -340,17 +343,33 @@ impl<'g, S: BinState, E: Send + Sync> Solver<'g, S, E> {
             }
         }
 
+        for (node, head) in self.beam.iter_mut() {
+            self.search_graph[node] = head.close_best(node, &self.objective, self.context, &self.search_graph);
+        }
+
         assert!(self.beam.len() <= self.beam.width);
         self.max_beam = self.max_beam.max(self.beam.len());
     }
 
+    #[cfg(feature = "indicatif")]
+    pub fn solve_progress(&mut self) -> Option<Solution> {
+        let pb = indicatif::ProgressBar::new(self.dag.node_count() as u64)
+            .with_style(indicatif::ProgressStyle::with_template(
+                "[{elapsed}, eta {eta}] {bar:40.cyan/blue} {pos:>7}/{len:7} {msg}"
+            ).unwrap().progress_chars("=>-"));
+        let sol = self.solve_internal(|| pb.inc(1));
+        pb.finish_and_clear();
+        sol
+    }
+
     pub fn solve(&mut self) -> Option<Solution> {
-        let mut i = 0;
+        self.solve_internal(|| ())
+    }
+
+    fn solve_internal(&mut self, mut advance_cb: impl FnMut()) -> Option<Solution> {
         while !self.beam.is_empty() {
-            println!("{}", self.beam.len());
             self.advance();
-            println!("advance {i}");
-            i += 1;
+            advance_cb();
         }
 
         let end = *self.trans_table.get(&self.dag.node_indices().collect())?;

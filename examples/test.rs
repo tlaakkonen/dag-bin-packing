@@ -25,7 +25,7 @@ fn main() {
         type Context = BinPackingContext;
         type Node = usize;
 
-        fn new_empty(context: &Self::Context) -> Self {
+        fn new_empty(_c: &Self::Context) -> Self {
             BinPackingState(0)
         }
 
@@ -38,7 +38,7 @@ fn main() {
             }
         }
 
-        fn score(&self, context: &Self::Context) -> i32 {
+        fn score(&self, _c: &Self::Context) -> i32 {
             -1
         }
     }

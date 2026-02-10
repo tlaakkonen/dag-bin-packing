@@ -1,5 +1,5 @@
 use std::{collections::{BTreeSet, HashMap}};
-use petgraph::{Direction, graph::{DiGraph, NodeIndex}};
+use petgraph::{Direction, graph::{DiGraph, NodeIndex}, stable_graph::StableDiGraph};
 
 // We assume that try_add is independent of order!
 pub trait BinState: Clone + Send + Sync {
@@ -33,7 +33,7 @@ pub enum Objective {
 
 type SearchNodeIndex = NodeIndex;
 type DAGNodeIndex = NodeIndex;
-type DAGNodeSet = BTreeSet<DAGNodeIndex>;
+type DAGNodeSet = im_rc::OrdSet<DAGNodeIndex>;
 
 #[derive(Debug, Clone, Copy)]
 enum SearchNode {
@@ -51,7 +51,7 @@ struct OpenBin<S> {
 }
 
 impl<S: BinState> OpenBin<S> {
-    fn score(&self, objective: &Objective, context: &S::Context, search_graph: &DiGraph<SearchNode, DAGNodeIndex>) -> (i32, i32, i32) {
+    fn score(&self, objective: &Objective, context: &S::Context, search_graph: &StableDiGraph<SearchNode, DAGNodeIndex>) -> (i32, i32, i32) {
         match search_graph[self.start] {
             SearchNode::Root => {
                 let s = self.state.score(context);
@@ -71,7 +71,7 @@ impl<S: BinState> OpenBin<S> {
         }
     }
 
-    fn potential_score(&self, item: &S::Node, objective: &Objective, context: &S::Context, search_graph: &DiGraph<SearchNode, DAGNodeIndex>) -> Option<(i32, i32, i32)> {
+    fn potential_score(&self, item: &S::Node, objective: &Objective, context: &S::Context, search_graph: &StableDiGraph<SearchNode, DAGNodeIndex>) -> Option<(i32, i32, i32)> {
         match search_graph[self.start] {
             SearchNode::Root => {
                 let s = self.state.try_add_score(item, context)?;
@@ -117,7 +117,7 @@ impl<S: BinState> SearchHead<S> {
         !self.open.is_empty()
     }
 
-    fn close_best(&mut self, here: SearchNodeIndex, objective: &Objective, context: &S::Context, search_graph: &DiGraph<SearchNode, DAGNodeIndex>) -> SearchNode {        
+    fn close_best(&mut self, here: SearchNodeIndex, objective: &Objective, context: &S::Context, search_graph: &StableDiGraph<SearchNode, DAGNodeIndex>) -> SearchNode {        
         // Compute the best bin to close at this location
         let best = self.open.iter()
             .max_by_key(|bin| bin.score(objective, context, search_graph))
@@ -144,19 +144,19 @@ impl<S: BinState> SearchHead<S> {
         }
     }
 
-    fn best_score(&self, objective: &Objective, context: &S::Context, search_graph: &DiGraph<SearchNode, DAGNodeIndex>) -> (i32, i32, i32) {
+    fn best_score(&self, objective: &Objective, context: &S::Context, search_graph: &StableDiGraph<SearchNode, DAGNodeIndex>) -> (i32, i32, i32) {
         self.open.iter()
             .map(|o| o.score(objective, context, search_graph))
             .max().expect("there must be at least one open bin")
     }
 
-    fn best_potential_score(&self, item: &S::Node, objective: &Objective, context: &S::Context, search_graph: &DiGraph<SearchNode, DAGNodeIndex>) -> Option<(i32, i32, i32)> {
+    fn best_potential_score(&self, item: &S::Node, objective: &Objective, context: &S::Context, search_graph: &StableDiGraph<SearchNode, DAGNodeIndex>) -> Option<(i32, i32, i32)> {
         self.open.iter()
             .flat_map(|o| o.potential_score(item, objective, context, search_graph))
             .max()
     }
 
-    fn prune(&mut self, width: usize, objective: &Objective, context: &S::Context, search_graph: &DiGraph<SearchNode, DAGNodeIndex>) -> bool {
+    fn prune(&mut self, width: usize, objective: &Objective, context: &S::Context, search_graph: &StableDiGraph<SearchNode, DAGNodeIndex>) -> bool {
         if self.open.len() <= width { return false }
         self.open.sort_by_key(|o| o.score(objective, context, search_graph));
         self.open.reverse();
@@ -236,7 +236,8 @@ impl<S: BinState> Beam<S> {
         }
     }
 
-    fn add(&mut self, score: (i32, i32, i32), node: SearchNodeIndex, mut head: SearchHead<S>) {
+    #[must_use]
+    fn add(&mut self, score: (i32, i32, i32), node: SearchNodeIndex, mut head: SearchHead<S>) -> Option<(SearchNodeIndex, DAGNodeSet)> {
         if let Some(prev) = self.heads.get_mut(&node) {
             if prev.score < score {
                 let prev_key = BeamKey { score: prev.score, node };
@@ -247,15 +248,20 @@ impl<S: BinState> Beam<S> {
             }
 
             prev.head.merge_from(&mut head);
+            None
         } else {
-            if self.priority.len() >= self.width && let Some(first) = self.priority.first() {
-                if score <= first.score { return }
+            let removed = if self.priority.len() >= self.width && let Some(first) = self.priority.first() {
+                if score <= first.score { return Some((node, head.visited)) }
                 let first_key = self.priority.pop_first().unwrap();
-                self.heads.remove(&first_key.node);
-            }
+                let value = self.heads.remove(&first_key.node).unwrap();
+                Some((first_key.node, value.head.visited))
+            } else {
+                None
+            };
 
             self.priority.insert(BeamKey { score, node });
             self.heads.insert(node, BeamValue { score, head });
+            removed
         }
     }
 
@@ -276,9 +282,10 @@ pub struct Solver<'g, S: BinState, E=()> {
     max_beam: usize,
     pruned_dyn: bool,
     objective: Objective,
-    search_graph: DiGraph<SearchNode, DAGNodeIndex>,
+    search_graph: StableDiGraph<SearchNode, DAGNodeIndex>,
     trans_table: HashMap<DAGNodeSet, SearchNodeIndex>,
-    beam: Beam<S>
+    beam: Beam<S>,
+    count: usize
 }
 
 impl<'g, S: BinState, E: Send + Sync> Solver<'g, S, E> {
@@ -288,7 +295,7 @@ impl<'g, S: BinState, E: Send + Sync> Solver<'g, S, E> {
     ) -> Self {
         assert!(beam_width > 0, "beam width must be positive");
 
-        let mut search_graph = DiGraph::new();
+        let mut search_graph = StableDiGraph::new();
         let root_id = search_graph.add_node(SearchNode::Root);
         
 
@@ -306,16 +313,21 @@ impl<'g, S: BinState, E: Send + Sync> Solver<'g, S, E> {
             open: vec![OpenBin { start: root_id, state: S::new_empty(context) }]
         };
         let mut beam = Beam::new(beam_width);
-        beam.add(root_head.best_score(&objective, context, &search_graph), root_id, root_head);
+        let _ = beam.add(root_head.best_score(&objective, context, &search_graph), root_id, root_head);
 
         Solver {
             context, dag, dyn_width, objective,
             search_graph, trans_table, beam,
-            max_beam: 1, pruned_dyn: false
+            max_beam: 1, pruned_dyn: false, count: 0
         }
     }
 
     pub fn advance(&mut self) {
+        self.count += 1;
+        if self.count % 256 == 0 {
+            self.garbage_collect();
+        }
+
         for (from, head) in self.beam.drain() {
             for &item in &head.frontier {
                 let potential_score = head.best_potential_score(&self.dag[item], &self.objective, self.context, &self.search_graph);
@@ -339,7 +351,10 @@ impl<'g, S: BinState, E: Send + Sync> Solver<'g, S, E> {
                 }
 
                 let score = head.best_score(&self.objective, self.context, &self.search_graph);
-                self.beam.add(score, node, head);
+                if let Some((idx, set)) = self.beam.add(score, node, head) {
+                    self.search_graph.remove_node(idx);
+                    self.trans_table.remove(&set);
+                }
             }
         }
 
@@ -349,6 +364,22 @@ impl<'g, S: BinState, E: Send + Sync> Solver<'g, S, E> {
 
         assert!(self.beam.len() <= self.beam.width);
         self.max_beam = self.max_beam.max(self.beam.len());
+    }
+
+    fn garbage_collect(&mut self) {
+        loop {
+            let mut progress = false;
+            self.search_graph.retain_nodes(|g, n| {
+                let keep = self.beam.heads.contains_key(&n) || g.neighbors_directed(n , Direction::Outgoing).next().is_some();
+                progress |= !keep;
+                keep
+            });
+            if !progress { break }
+        }
+
+        self.trans_table.retain(|_, v| {
+            self.search_graph.contains_node(*v)
+        });
     }
 
     #[cfg(feature = "indicatif")]
@@ -439,7 +470,7 @@ pub enum DotOptions {
 impl<'g, S: BinState, E: Send + Sync> Solver<'g, S, E> where S::Node: std::fmt::Debug {
     pub fn to_dot(&self, opts: DotOptions) -> String {
         use std::fmt::Write;
-        use petgraph::visit::EdgeRef;
+        use petgraph::visit::{IntoEdgeReferences, EdgeRef};
 
         let mut out = String::new();
 
